@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+.venv/
+*.egg-info/
+build/
+dist/
+# model files are downloaded, never committed
+*.onnx
+*.onnx.data
+*.safetensors
+*.bin
