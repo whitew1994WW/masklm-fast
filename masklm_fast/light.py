@@ -1,0 +1,113 @@
+"""Load MaskLM with the backbone on ONNX Runtime and nothing of the Qwen backbone in PyTorch.
+
+The reference package builds the model with its own loader (masklm/engine.py). Here the same loader runs with a stand-in for its Backbone
+class: the stand-in holds no weights and its forward calls the ONNX graph, which does the embedding lookup and all backbone layers. The
+heads, the decode and the post-processing are the reference package's own code, loaded from a small heads file. So there is no Qwen
+weight download, no 248k-row embedding table in PyTorch and no LoRA wrapping at load time."""
+from __future__ import annotations
+
+import os
+import time
+
+
+class OrtIdsBackbone:
+    """ONNX graph inputs: input_ids (B, T) int64, extra (B, T, D) float32 (the card-control vectors the reference adds to the input
+    embeddings; zeros where none), lengths (B,) int64. Output: hidden (B, T, D) float32."""
+
+    def __init__(self, onnx_path: str, threads: int | None = None, providers: list | None = None):
+        import onnxruntime as ort
+        so = ort.SessionOptions()
+        if threads:
+            so.intra_op_num_threads = int(threads)
+        so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        t = time.time()
+        self.session = ort.InferenceSession(onnx_path, so, providers=providers or ["CPUExecutionProvider"])
+        self.load_s = round(time.time() - t, 2)
+        meta = self.session.get_modelmeta().custom_metadata_map
+        self.hidden = int(meta.get("hidden", 1024))
+        self.n_orig_vocab = int(meta.get("n_orig_vocab", 0))
+        self.stats = {"calls": 0, "tokens": 0, "seconds": 0.0}
+
+    def _run(self, ids, ex, lens):
+        t = time.perf_counter()
+        out = self.session.run(None, {"input_ids": ids, "extra": ex, "lengths": lens})[0]
+        self.stats["calls"] += 1
+        self.stats["tokens"] += int(ids.shape[0] * ids.shape[1])
+        self.stats["seconds"] += time.perf_counter() - t
+        return out
+
+    def run(self, input_ids, extra, lengths):
+        """input_ids (B, T), extra (B, T, D) or None, lengths (B,) -> torch float32 (B, T, D). Each sequence runs at its own length (no
+        time spent on padding); positions past a row's length are zeros."""
+        import numpy as np
+        import torch
+        B, T = input_ids.shape
+        ids = input_ids.detach().long().cpu().numpy()
+        ex = extra.detach().float().cpu().numpy() if extra is not None else None
+        out = np.zeros((B, T, self.hidden), np.float32)
+        for r, n in enumerate(int(x) for x in lengths):
+            if n:
+                e = np.ascontiguousarray(ex[r:r + 1, :n]) if ex is not None else np.zeros((1, n, self.hidden), np.float32)
+                out[r, :n] = self._run(np.ascontiguousarray(ids[r:r + 1, :n]), e, np.array([n], dtype=np.int64))[0]
+        return torch.from_numpy(out)
+
+
+def stub_backbone_class(ob: OrtIdsBackbone):
+    import torch
+
+    class StubBackbone(torch.nn.Module):
+        """Stands in for textobj.model.Backbone: no parameters; forward runs the ONNX backbone."""
+
+        def __init__(self, cfg, tokenizer):
+            super().__init__()
+            self.model = torch.nn.Module()     # the loader hands this to its compile step: nothing in it to compile
+            self.hidden = ob.hidden
+            self.is_qwen35 = False
+            self.ort = ob
+
+        def forward(self, input_ids, attention_mask, extra=None):
+            return ob.run(input_ids, extra, attention_mask.sum(1)).to(input_ids.device)
+
+        def forward_varlen(self, input_ids, aux, host, extra=None):
+            import torch as _t
+            B, T = input_ids.shape
+            flat = aux["flat_idx"]
+            ids = input_ids.reshape(-1)[flat]
+            ex = extra.reshape(B * T, -1)[flat] if extra is not None else None
+            lens = [int(n) for n in host["lengths"]]
+            Lm = max(lens)
+            pid = ids.new_zeros(len(lens), Lm)
+            pex = None if ex is None else ex.new_zeros(len(lens), Lm, ex.shape[-1])
+            i = 0
+            for r, n in enumerate(lens):
+                pid[r, :n] = ids[i:i + n]
+                if pex is not None:
+                    pex[r, :n] = ex[i:i + n]
+                i += n
+            h = ob.run(pid, pex, _t.tensor(lens))
+            h = _t.cat([h[r, :n] for r, n in enumerate(lens)], 0).to(input_ids.device)
+            full = h.new_zeros(B * T, h.shape[-1]).index_copy(0, flat, h)
+            return full.reshape(B, T, -1)
+    return StubBackbone
+
+
+def load_light(package_dir: str, *, threads: int = 8, profile: str | None = None, providers: list | None = None, onnx_name: str = "backbone.onnx"):
+    """package_dir holds: config.json (the release config), heads.safetensors (every tensor of model.safetensors outside the backbone),
+    the ONNX backbone, and backbone/ (the backbone's config.json and tokenizer files, no weights). Returns a masklm.MaskLM."""
+    import torch
+    from masklm import engine
+    from masklm.pipeline import MaskLM
+    engine.ensure_vendor_on_path()
+    import textobj.model as TM
+    torch.set_num_threads(threads)
+    ob = OrtIdsBackbone(os.path.join(package_dir, onnx_name), threads=threads, providers=providers)
+    real = TM.Backbone
+    TM.Backbone = stub_backbone_class(ob)
+    try:
+        state = engine.load_model(package_dir, weights=os.path.join(package_dir, "heads.safetensors"), device="cpu", profile=profile,
+                                  backbone=os.path.join(package_dir, "backbone"), cpu_threads=threads, runner="torch")
+    finally:
+        TM.Backbone = real
+    state["path"].update(backbone_runner="onnxruntime", onnx=onnx_name, ort_session_s=ob.load_s,
+                         ort_providers=ob.session.get_providers())
+    return MaskLM(state, package_dir)

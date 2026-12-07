@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "masklm-fast"
+version = "0.1.0.dev0"
+description = "Fast local inference for MaskLM-0.8B: the backbone on ONNX Runtime, a compact model file, no backbone download"
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "Apache-2.0"}
+authors = [{name = "William White"}]
+dependencies = [
+  "onnxruntime>=1.22",
+  "numpy>=2.0",
+  "safetensors>=0.8",
+  "huggingface_hub>=1.0",
+  # and the masklm package of the model repository (heads, decode, post-processing); see README.md, "Install"
+]
+
+[project.optional-dependencies]
+build = ["onnx>=1.18", "onnxscript>=0.3"]
+test = ["pytest>=8", "onnx>=1.18", "onnxscript>=0.3"]
+
+[project.urls]
+Homepage = "https://mask-lm.com"
+Model = "https://huggingface.co/mask-lm/MaskLM-0.8B"
+
+[tool.setuptools.packages.find]
+include = ["masklm_fast*"]
