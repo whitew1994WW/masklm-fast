@@ -1,5 +1,6 @@
-"""Integration tests on a compact model folder (set MASKLM_FAST_PACKAGE to it). With MASKLM_RELEASE set to the release (a local folder or
-mask-lm/MaskLM-0.8B), the outputs are also compared with the reference package on the CPU."""
+"""Integration tests on a compact model folder (set MASKLM_FAST_PACKAGE to it, or to a folder holding it in onnx/, as the model repository
+does). With MASKLM_RELEASE set to the release (a local folder or mask-lm/MaskLM-0.8B), the outputs are also compared with the reference
+package on the CPU."""
 import hashlib
 import json
 import os
@@ -9,6 +10,8 @@ import pytest
 PKG = os.environ.get("MASKLM_FAST_PACKAGE")
 REL = os.environ.get("MASKLM_RELEASE")
 pytestmark = pytest.mark.skipif(not PKG, reason="set MASKLM_FAST_PACKAGE to a compact model folder")
+if PKG and not os.path.exists(os.path.join(PKG, "config.json")) and os.path.exists(os.path.join(PKG, "onnx", "config.json")):
+    PKG = os.path.join(PKG, "onnx")
 
 TEXT = ("Invoice 4711 from Northwind Ltd, dated 3 March 2025, total EUR 1,250.00. Contact: Ada Lovelace. "
         "The applicant, Maria Keller, was born on 4 May 1980 and lives in Graz.")

@@ -93,20 +93,29 @@ def stub_backbone_class(ob: OrtIdsBackbone):
     return StubBackbone
 
 
-def load_light(package_dir: str, *, threads: int = 8, profile: str | None = None, providers: list | None = None, onnx_name: str = "backbone.onnx"):
+def load_light(package_dir: str, *, threads: int = 8, profile: str | None = None, providers: list | None = None, onnx_name: str = "backbone.onnx",
+               device: str = "cpu"):
     """package_dir holds: config.json (the release config), heads.safetensors (every tensor of model.safetensors outside the backbone),
-    the ONNX backbone, and backbone/ (the backbone's config.json and tokenizer files, no weights). Returns a masklm.MaskLM."""
-    import torch
+    the ONNX backbone, and backbone/ (the backbone's config.json and tokenizer files, no weights). Returns a masklm.MaskLM.
+    device "cuda": the backbone on ONNX Runtime's CUDA provider (needs onnxruntime-gpu) and the heads on the GPU."""
+    import torch   # before onnxruntime: on Windows torch puts its CUDA libraries on the DLL path, which onnxruntime-gpu can use
     from masklm import engine
     from masklm.pipeline import MaskLM
     engine.ensure_vendor_on_path()
     import textobj.model as TM
     torch.set_num_threads(threads)
+    if device not in ("cpu", "cuda"):
+        raise ValueError("device must be 'cpu' or 'cuda'")
+    if device == "cuda" and providers is None:
+        providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
     ob = OrtIdsBackbone(os.path.join(package_dir, onnx_name), threads=threads, providers=providers)
+    if device == "cuda" and ob.session.get_providers()[0] != "CUDAExecutionProvider":
+        raise RuntimeError(f"ONNX Runtime did not start its CUDA provider (providers {ob.session.get_providers()}); "
+                           "install onnxruntime-gpu for your CUDA version")
     real = TM.Backbone
     TM.Backbone = stub_backbone_class(ob)
     try:
-        state = engine.load_model(package_dir, weights=os.path.join(package_dir, "heads.safetensors"), device="cpu", profile=profile,
+        state = engine.load_model(package_dir, weights=os.path.join(package_dir, "heads.safetensors"), device=device, profile=profile,
                                   backbone=os.path.join(package_dir, "backbone"), cpu_threads=threads, runner="torch")
     finally:
         TM.Backbone = real
