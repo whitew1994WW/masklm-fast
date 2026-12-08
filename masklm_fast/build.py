@@ -14,8 +14,8 @@ Steps:
    weight is stored as float16 with a Cast in front, which ONNX Runtime folds into float32 constants when the session starts: half the file,
    float32 arithmetic; then run the file in ONNX Runtime on the probe and check it against the reference backbone again. (Int8 was tried and left out: dynamic int8 moved the last hidden state by 15 % relative L2, 8-bit weight-only by 1.8 %
    and ran slower; float16 storage moves it by 0.04 %.)
-5. write heads.safetensors (every tensor outside the backbone), config.json (the release config plus a "masklm_fast" section) and, in
-   backbone/, the backbone's config.json and tokenizer files (no weights)."""
+5. write heads.safetensors (every tensor outside the backbone) and config.json (the release config plus a "masklm_fast" section). The
+   backbone's config and tokenizer files are not copied: the loader fetches them at the revision config.json pins (masklm_fast.light)."""
 from __future__ import annotations
 
 import argparse
@@ -24,8 +24,6 @@ import json
 import os
 import shutil
 import time
-
-TOKENIZER_FILES = ("tokenizer.json", "tokenizer_config.json", "vocab.json", "merges.txt", "chat_template.jinja")
 
 
 def sha256(path: str) -> str:
@@ -166,7 +164,7 @@ def main(argv=None):
     torch.set_num_threads(a.threads)
     if os.environ.get("CUDA_VISIBLE_DEVICES") == "":
         hide_cuda_probes(torch)
-    from masklm import MaskLM, engine
+    from masklm import MaskLM
     from masklm_fast.backbone import BackboneConfig, IdsBackbone, load_merged_state, onnx_translations
     rep = {"release": a.release}
     t = time.time()
@@ -242,16 +240,11 @@ def main(argv=None):
     if rep["onnx_probe_rel_l2"] > (2e-3 if a.weights == "fp16" else 1e-4):
         raise SystemExit(f"the ONNX backbone does not match the reference (relative L2 {rep['onnx_probe_rel_l2']:.2e})")
 
-    # 5. heads, config, tokenizer
+    # 5. heads, config
     rcfg = json.load(open(os.path.join(a.release, "config.json"), encoding="utf-8"))
     full = load_file(os.path.join(a.release, rcfg.get("weights", "model.safetensors")))
     heads = {k: v.contiguous() for k, v in full.items() if not k.startswith("backbone.")}
     save_file(heads, os.path.join(a.out, "heads.safetensors"), metadata={"format": "pt"})
-    bdir = engine.pinned_backbone(rcfg)
-    os.makedirs(os.path.join(a.out, "backbone"), exist_ok=True)
-    for f in TOKENIZER_FILES + ("config.json",):   # the backbone's config and tokenizer (no weights): what the loader reads from --backbone
-        if os.path.exists(os.path.join(bdir, f)):
-            shutil.copy2(os.path.join(bdir, f), os.path.join(a.out, "backbone", f))
     files = sorted(os.path.relpath(os.path.join(d, f), a.out).replace(os.sep, "/") for d, _, fs in os.walk(a.out) for f in fs)
     rcfg["weights"] = "heads.safetensors"
     rcfg["masklm_fast"] = {"backbone_onnx": "backbone.onnx", "weights": a.weights, "attention": "com.microsoft.MultiHeadAttention",

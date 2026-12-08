@@ -26,8 +26,9 @@ masklm-fast replaces only the backbone:
 
 - **The backbone runs on ONNX Runtime**, one sequence at a time, so no time goes into padding. Its attention is ONNX Runtime's tiled
   (flash) attention kernel, so memory grows with the length of the text, not with its square.
-- **One compact model folder** (1.67 GB): the LoRA adapters merged into the backbone weights, stored as float16 and computed in float32,
-  plus the heads and the tokenizer. No download of the base model's weights.
+- **One compact model folder** (1.63 GB): the LoRA adapters merged into the backbone weights, stored as float16 and computed in float32,
+  plus the heads. No download of the base model's weights: only its tokenizer is fetched (about 23 MB, once, at the revision the model
+  pins).
 - **Everything else is the reference code**: the cards, the decode, the decode profiles and the post-processing are the `masklm`
   package's own, so `load()` returns the same `MaskLM` object with the same `extract` API.
 - **Checked against the reference.** The merged backbone matches the reference backbone to a relative difference of 1e-6 (float32) and
@@ -103,7 +104,7 @@ Intel Core i7-14700 (20 cores), 64 GB RAM, Windows 11; NVIDIA RTX 4070 Ti SUPER 
 | Path | Device | Threads | Load | Decode | Model download |
 |---|---|---|---|---|---|
 | reference `masklm` (PyTorch, float32) | CPU | 8 | 11-19 s ¹ | 811 s (0.074 docs/s) | 1.97 GB + 1.7 GB base model |
-| **masklm-fast** (ONNX Runtime, float16 weights, float32 compute) | CPU | 8 | 13-28 s ¹ | **198 s (0.30 docs/s), 4.1× faster** | 1.67 GB |
+| **masklm-fast** (ONNX Runtime, float16 weights, float32 compute) | CPU | 8 | 13-28 s ¹ | **198 s (0.30 docs/s), 4.1× faster** | 1.63 GB + 23 MB tokenizer |
 | reference `masklm` (bf16, flash-attention, fla) | GPU | – | 43 s | 18.6 docs/s ² | 1.97 GB + 1.7 GB base model |
 
 The two CPU rows were timed back to back on an otherwise idle machine, and give the same output on 59 of the 60 documents. On the
@@ -140,9 +141,12 @@ reference again and writes the folder:
 masklm-0.8b-fast/
   config.json            the release config + a "masklm_fast" section (file hashes)
   heads.safetensors      every weight outside the backbone (119 MB)
-  backbone.onnx(.data)   the backbone with its embedding table, float16 weights (1.53 GB)
-  backbone/              the base model's config and tokenizer files (no weights)
+  backbone.onnx(.data)   the backbone with its embedding table, float16 weights (1.51 GB)
 ```
+
+The base model's config and tokenizer files are not in the folder: `load()` fetches them once from `Qwen/Qwen3.5-0.8B` at the revision
+`config.json` pins (into the Hugging Face cache; offline, from the cache), as the reference package does. `load(path, backbone=folder)`
+uses a local copy instead.
 
 About five minutes on the CPU above. The reference model alone takes about 18 GB of RAM in float32, so plan for more than that.
 `--weights fp32` keeps float32 weights (3 GB, bit-for-bit the merged float32 backbone).

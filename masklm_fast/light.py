@@ -6,8 +6,31 @@ heads, the decode and the post-processing are the reference package's own code, 
 weight download, no 248k-row embedding table in PyTorch and no LoRA wrapping at load time."""
 from __future__ import annotations
 
+import json
 import os
 import time
+
+# What the loader reads from the backbone's folder: its config and tokenizer, no weights (about 23 MB for Qwen3.5-0.8B).
+BACKBONE_FILES = ("config.json", "tokenizer.json", "tokenizer_config.json", "vocab.json", "merges.txt", "chat_template.jinja")
+
+
+def backbone_dir(package_dir: str, backbone: str | None = None) -> str:
+    """The folder with the backbone's config and tokenizer files: `backbone` if given, else the package's own backbone/ folder if it has
+    one, else the files of the backbone config.json pins ("backbone" at "backbone_revision"), fetched once into the Hugging Face cache
+    (offline: read from the cache), as the reference package does. Only those files: no weights."""
+    if backbone:
+        return backbone
+    local = os.path.join(package_dir, "backbone")
+    if os.path.isdir(local):
+        return local
+    cfg = json.load(open(os.path.join(package_dir, "config.json"), encoding="utf-8"))
+    from huggingface_hub import snapshot_download
+    try:
+        return snapshot_download(cfg["backbone"], revision=cfg["backbone_revision"], allow_patterns=list(BACKBONE_FILES))
+    except Exception as e:  # noqa: BLE001
+        raise RuntimeError(f"the tokenizer of {cfg['backbone']} at revision {cfg['backbone_revision']} is not in the Hugging Face cache and "
+                           f"could not be downloaded ({type(e).__name__}); download it once, or pass backbone=<a folder with its config.json "
+                           "and tokenizer files>") from e
 
 
 class OrtIdsBackbone:
@@ -94,9 +117,9 @@ def stub_backbone_class(ob: OrtIdsBackbone):
 
 
 def load_light(package_dir: str, *, threads: int = 8, profile: str | None = None, providers: list | None = None, onnx_name: str = "backbone.onnx",
-               device: str = "cpu"):
-    """package_dir holds: config.json (the release config), heads.safetensors (every tensor of model.safetensors outside the backbone),
-    the ONNX backbone, and backbone/ (the backbone's config.json and tokenizer files, no weights). Returns a masklm.MaskLM.
+               device: str = "cpu", backbone: str | None = None):
+    """package_dir holds: config.json (the release config), heads.safetensors (every tensor of model.safetensors outside the backbone)
+    and the ONNX backbone. The backbone's config and tokenizer files come from `backbone_dir` (see there). Returns a masklm.MaskLM.
     device "cuda": the backbone on ONNX Runtime's CUDA provider (needs onnxruntime-gpu) and the heads on the GPU."""
     import torch   # before onnxruntime: on Windows torch puts its CUDA libraries on the DLL path, which onnxruntime-gpu can use
     from masklm import engine
@@ -108,6 +131,7 @@ def load_light(package_dir: str, *, threads: int = 8, profile: str | None = None
         raise ValueError("device must be 'cpu' or 'cuda'")
     if device == "cuda" and providers is None:
         providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
+    bdir = backbone_dir(package_dir, backbone)
     ob = OrtIdsBackbone(os.path.join(package_dir, onnx_name), threads=threads, providers=providers)
     if device == "cuda" and ob.session.get_providers()[0] != "CUDAExecutionProvider":
         raise RuntimeError(f"ONNX Runtime did not start its CUDA provider (providers {ob.session.get_providers()}); "
@@ -116,7 +140,7 @@ def load_light(package_dir: str, *, threads: int = 8, profile: str | None = None
     TM.Backbone = stub_backbone_class(ob)
     try:
         state = engine.load_model(package_dir, weights=os.path.join(package_dir, "heads.safetensors"), device=device, profile=profile,
-                                  backbone=os.path.join(package_dir, "backbone"), cpu_threads=threads, runner="torch")
+                                  backbone=bdir, cpu_threads=threads, runner="torch")
     finally:
         TM.Backbone = real
     state["path"].update(backbone_runner="onnxruntime", onnx=onnx_name, ort_session_s=ob.load_s,

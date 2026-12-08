@@ -17,11 +17,13 @@ __all__ = ["load"]
 
 
 def load(path_or_repo: str, *, threads: int | None = None, profile: str | None = None, revision: str | None = None,
-         providers: list | None = None, subfolder: str = "onnx", device: str = "cpu"):
-    """path_or_repo: a compact model folder (config.json, heads.safetensors, backbone.onnx + .data, backbone/) or a Hugging Face repo id
+         providers: list | None = None, subfolder: str = "onnx", device: str = "cpu", backbone: str | None = None):
+    """path_or_repo: a compact model folder (config.json, heads.safetensors, backbone.onnx + .data) or a Hugging Face repo id
     holding one in `subfolder` (default "onnx", as in mask-lm/MaskLM-0.8B; only that folder is downloaded; "" for a repo whose root is
     the folder). threads: CPU threads for ONNX Runtime and PyTorch (default: min(8, cpu count)). profile: a decode profile of config.json
-    (default "default", the profile behind the reported numbers). device: "cpu", or "cuda" with onnxruntime-gpu installed."""
+    (default "default", the profile behind the reported numbers). device: "cpu", or "cuda" with onnxruntime-gpu installed.
+    The tokenizer is not in the folder: it is fetched once from the base model's repository at the revision config.json pins (about
+    23 MB, no weights); backbone: a local folder with the base model's config.json and tokenizer files instead."""
     from .light import load_light
     path = path_or_repo
     if not os.path.isdir(path):
@@ -30,4 +32,4 @@ def load(path_or_repo: str, *, threads: int | None = None, profile: str | None =
     if subfolder and not os.path.exists(os.path.join(path, "backbone.onnx")) and os.path.exists(os.path.join(path, subfolder, "backbone.onnx")):
         path = os.path.join(path, subfolder)
     threads = threads or min(8, os.cpu_count() or 1)
-    return load_light(path, threads=threads, profile=profile, providers=providers, device=device)
+    return load_light(path, threads=threads, profile=profile, providers=providers, device=device, backbone=backbone)
