@@ -12,13 +12,15 @@ import time
 
 class OrtIdsBackbone:
     """ONNX graph inputs: input_ids (B, T) int64, extra (B, T, D) float32 (the card-control vectors the reference adds to the input
-    embeddings; zeros where none), lengths (B,) int64. Output: hidden (B, T, D) float32."""
+    embeddings; zeros where none), lengths (B,) int64. Output: hidden (B, T, D) float32. The graph's attention has no key mask (ONNX
+    Runtime's tiled MultiHeadAttention), so it is called with one sequence at a time, at its own length."""
 
-    def __init__(self, onnx_path: str, threads: int | None = None, providers: list | None = None):
+    def __init__(self, onnx_path: str, threads: int | None = None, providers: list | None = None, arena: bool = True):
         import onnxruntime as ort
         so = ort.SessionOptions()
         if threads:
             so.intra_op_num_threads = int(threads)
+        so.enable_cpu_mem_arena = bool(arena)
         so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
         t = time.time()
         self.session = ort.InferenceSession(onnx_path, so, providers=providers or ["CPUExecutionProvider"])

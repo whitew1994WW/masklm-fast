@@ -24,7 +24,8 @@ MaskLM-0.8B reads a text and a list of cards (what to find, in plain words) and 
 `masklm` package, shipped with the model, runs it with PyTorch. On a CPU almost all of its time goes into the backbone, in padded batches.
 masklm-fast replaces only the backbone:
 
-- **The backbone runs on ONNX Runtime**, one sequence at a time, so no time goes into padding.
+- **The backbone runs on ONNX Runtime**, one sequence at a time, so no time goes into padding. Its attention is ONNX Runtime's tiled
+  (flash) attention kernel, so memory grows with the length of the text, not with its square.
 - **One compact model folder** (1.67 GB): the LoRA adapters merged into the backbone weights, stored as float16 and computed in float32,
   plus the heads and the tokenizer. No download of the base model's weights.
 - **Everything else is the reference code**: the cards, the decode, the decode profiles and the post-processing are the `masklm`
@@ -117,6 +118,10 @@ Where the time goes: on the CPU, the backbone takes over 99 % of the decode on b
 Backbone alone, one sequence per call (8 threads, 27 sequences of 84-445 tokens): PyTorch float32 219 tokens/s, ONNX Runtime float32
 344 tokens/s, ONNX Runtime with float16 weights 335 tokens/s.
 
+Memory, backbone alone, one sequence, 8 threads: 3.6 GB once loaded, about 4 GB for a text of a few hundred tokens, 6.7 GB at 4,096
+tokens and 13 GB at 16,000 tokens, the longest piece the model reads at once (longer texts are split). Before the attention ran tiled,
+16,000 tokens took 28.5 GB.
+
 Integer quantisation was tried and left out: dynamic int8 (int8 activations) moved the last hidden state by 15 % (relative L2) and 8-bit
 weight-only quantisation by 1.8 % while running slower than float32. Float16 storage moves it by 0.04 %.
 
@@ -128,7 +133,8 @@ python -m masklm_fast.build --release mask-lm/MaskLM-0.8B --out masklm-0.8b-fast
 ```
 
 This loads the reference model once on the CPU (it downloads the release weights and the base model the first time), merges the LoRA
-adapters, checks the merged backbone against the reference, exports it to ONNX and writes the folder:
+adapters, checks the merged backbone against the reference, exports it to ONNX, runs the ONNX file in ONNX Runtime against the
+reference again and writes the folder:
 
 ```
 masklm-0.8b-fast/
@@ -147,8 +153,10 @@ The backbone of MaskLM-0.8B is Qwen3.5-0.8B's text model made bidirectional: the
 each Gated DeltaNet layer runs its recurrence forwards and on the reversed text and adds the two. `masklm_fast/backbone.py` writes this as
 one plain PyTorch module with the LoRA adapters merged in; the recurrence is the chunked gated delta rule (chunks of 64 tokens; the
 within-chunk triangular solve by recursive block inversion; the across-chunk recurrence as a `scan`, which exports to an ONNX `Loop`), so
-one ONNX graph takes any batch size and length. `masklm_fast/light.py` runs the reference package's loader with a stand-in for its
-backbone class that calls the ONNX graph; the heads come from `heads.safetensors`.
+one ONNX graph takes any length. The attention exports as ONNX Runtime's `com.microsoft.MultiHeadAttention`, which runs tiled on the CPU
+and never holds the length × length score matrix; it has no key mask, so the graph takes one sequence per call, which is how
+masklm-fast runs it. `masklm_fast/light.py` runs the reference package's loader with a stand-in for its backbone class that calls the
+ONNX graph; the heads come from `heads.safetensors`.
 
 ## Tests
 

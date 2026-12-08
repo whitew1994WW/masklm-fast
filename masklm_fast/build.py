@@ -9,9 +9,10 @@ Steps:
 2. merge every LoRA adapter into the backbone weights (W + scaling * B @ A, float32) and fold the added-token deltas into the embedding
    table, so the backbone is one plain module (masklm_fast.backbone.IdsBackbone);
 3. check it against the reference backbone on a probe batch;
-4. export it to ONNX (dynamic batch and length; the delta-rule recurrence is an ONNX Loop); with --weights fp16 (default) every large
+4. export it to ONNX (any length, one sequence per call; the delta-rule recurrence is an ONNX Loop, the attention ONNX Runtime's
+   com.microsoft.MultiHeadAttention, which runs tiled on the CPU, without the T x T score matrix); with --weights fp16 (default) every large
    weight is stored as float16 with a Cast in front, which ONNX Runtime folds into float32 constants when the session starts: half the file,
-   float32 arithmetic. (Int8 was tried and left out: dynamic int8 moved the last hidden state by 15 % relative L2, 8-bit weight-only by 1.8 %
+   float32 arithmetic; then run the file in ONNX Runtime on the probe and check it against the reference backbone again. (Int8 was tried and left out: dynamic int8 moved the last hidden state by 15 % relative L2, 8-bit weight-only by 1.8 %
    and ran slower; float16 storage moves it by 0.04 %.)
 5. write heads.safetensors (every tensor outside the backbone), config.json (the release config plus a "masklm_fast" section) and, in
    backbone/, the backbone's config.json and tokenizer files (no weights)."""
@@ -121,7 +122,7 @@ def main(argv=None):
     if os.environ.get("CUDA_VISIBLE_DEVICES") == "":
         hide_cuda_probes(torch)
     from masklm import MaskLM, engine
-    from masklm_fast.backbone import BackboneConfig, IdsBackbone, load_merged_state
+    from masklm_fast.backbone import BackboneConfig, IdsBackbone, load_merged_state, onnx_translations
     rep = {"release": a.release}
     t = time.time()
     m = MaskLM.from_pretrained(a.release, device="cpu", cpu_threads=a.threads)
@@ -155,13 +156,14 @@ def main(argv=None):
     os.makedirs(a.out, exist_ok=True)
     tmp = os.path.join(a.out, "_fp32")
     os.makedirs(tmp, exist_ok=True)
-    ib.backbone.use_scan(True)
+    ib.backbone.use_scan(True).use_fused_attention(True)   # fused attention has no key mask: rows without padding only
     x_ids = torch.randint(0, 1000, (2, 200))   # batch 2: torch.export fixes any dimension whose example size is 1
     bdim, tdim = torch.export.Dim("batch", max=256), torch.export.Dim("seq", max=65536)
     t = time.time()
-    prog = torch.onnx.export(ib, (x_ids, torch.zeros(2, 200, cfg.hidden), torch.tensor([200, 150])), dynamo=True,
+    prog = torch.onnx.export(ib, (x_ids, torch.zeros(2, 200, cfg.hidden), torch.tensor([200, 200])), dynamo=True,
                              dynamic_shapes=({0: bdim, 1: tdim}, {0: bdim, 1: tdim}, {0: bdim}),
-                             input_names=["input_ids", "extra", "lengths"], output_names=["hidden"], opset_version=21)
+                             input_names=["input_ids", "extra", "lengths"], output_names=["hidden"], opset_version=21,
+                             custom_translation_table=onnx_translations())
     fp32 = os.path.join(tmp, "backbone.onnx")
     prog.save(fp32, external_data=True)
     rep["export_s"] = round(time.time() - t, 1)
@@ -183,6 +185,16 @@ def main(argv=None):
         shutil.move(tmp, os.path.join(a.out, "fp32"))
     else:
         shutil.rmtree(tmp)
+    import onnxruntime as ort
+    so = ort.SessionOptions()
+    so.intra_op_num_threads = a.threads
+    sess = ort.InferenceSession(final, so, providers=["CPUExecutionProvider"])
+    got = sess.run(None, {"input_ids": ids.numpy(), "extra": torch.zeros(1, ids.shape[1], cfg.hidden).numpy(),
+                          "lengths": am.sum(1).numpy()})[0]
+    del sess
+    rep["onnx_probe_rel_l2"] = float((torch.from_numpy(got) - ref).norm() / ref.norm())
+    if rep["onnx_probe_rel_l2"] > (2e-3 if a.weights == "fp16" else 1e-4):
+        raise SystemExit(f"the ONNX backbone does not match the reference (relative L2 {rep['onnx_probe_rel_l2']:.2e})")
 
     # 5. heads, config, tokenizer
     rcfg = json.load(open(os.path.join(a.release, "config.json"), encoding="utf-8"))
@@ -196,7 +208,8 @@ def main(argv=None):
             shutil.copy2(os.path.join(bdir, f), os.path.join(a.out, "backbone", f))
     files = sorted(os.path.relpath(os.path.join(d, f), a.out).replace(os.sep, "/") for d, _, fs in os.walk(a.out) for f in fs)
     rcfg["weights"] = "heads.safetensors"
-    rcfg["masklm_fast"] = {"backbone_onnx": "backbone.onnx", "weights": a.weights, "hidden": cfg.hidden,
+    rcfg["masklm_fast"] = {"backbone_onnx": "backbone.onnx", "weights": a.weights, "attention": "com.microsoft.MultiHeadAttention",
+                           "hidden": cfg.hidden,
                            "files": {f: sha256(os.path.join(a.out, f)) for f in files if f not in ("config.json", "build_report.json")}}
     rcfg.pop("weights_sha256", None)
     with open(os.path.join(a.out, "config.json"), "w", encoding="utf-8", newline="\n") as f:

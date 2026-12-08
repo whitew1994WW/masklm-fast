@@ -1,7 +1,8 @@
 """Unit tests of the plain backbone on a tiny random configuration: no model download needed.
 
 The chunked gated delta rule is checked against the token-by-token recurrence it computes, padding must not change the outputs of the real
-tokens, and the exported ONNX graph (the scan form of the recurrence, an ONNX Loop) must match the PyTorch module."""
+tokens, the fused attention op must compute the masked attention on rows without padding, and the exported ONNX graphs (the scan form of
+the recurrence, an ONNX Loop; plain or fused attention) must match the PyTorch module."""
 import pytest
 import torch
 
@@ -71,20 +72,36 @@ def test_padding_does_not_change_real_tokens():
     assert torch.allclose(alone[0], batch[0, :90], atol=1e-5)
 
 
-def test_onnx_export_matches_torch(tmp_path):
+def test_fused_attention_matches_masked_attention():
+    m = tiny_model()
+    x = torch.randn(2, 70, TINY.hidden)
+    lengths = torch.tensor([70, 70])
+    with torch.no_grad():
+        want = m(x, lengths)
+        got = m.use_fused_attention(True)(x, lengths)
+    assert torch.allclose(got, want, atol=1e-5)
+
+
+@pytest.mark.parametrize("fused", [False, True])
+def test_onnx_export_matches_torch(tmp_path, fused):
     pytest.importorskip("onnxruntime")
     pytest.importorskip("onnxscript")
     import numpy as np
+    import onnx
     import onnxruntime as ort
-    m = tiny_model().use_scan(True)
-    x, lengths = torch.randn(2, 150, TINY.hidden), torch.tensor([150, 97])
+    from masklm_fast.backbone import onnx_translations
+    m = tiny_model().use_scan(True).use_fused_attention(fused)
+    x, lengths = torch.randn(2, 150, TINY.hidden), torch.tensor([150, 150 if fused else 97])
     b, t = torch.export.Dim("batch", max=64), torch.export.Dim("seq", max=32768)
     prog = torch.onnx.export(m, (x, lengths), dynamo=True, dynamic_shapes=({0: b, 1: t}, {0: b}), input_names=["inputs_embeds", "lengths"],
-                             output_names=["hidden"], opset_version=21)
+                             output_names=["hidden"], opset_version=21, custom_translation_table=onnx_translations() if fused else None)
     path = str(tmp_path / "tiny.onnx")
     prog.save(path)
+    ops = {n.op_type for n in onnx.load(path).graph.node}
+    assert ("MultiHeadAttention" in ops) == fused
     s = ort.InferenceSession(path, providers=["CPUExecutionProvider"])
-    for shape, lens in (((2, 150), [150, 97]), ((1, 33), [33]), ((3, 257), [257, 1, 200])):
+    cases = (((2, 150), [150, 150]), ((1, 33), [33]), ((1, 257), [257])) if fused else         (((2, 150), [150, 97]), ((1, 33), [33]), ((3, 257), [257, 1, 200]))
+    for shape, lens in cases:
         x2, l2 = torch.randn(*shape, TINY.hidden), torch.tensor(lens)
         with torch.no_grad():
             want = m(x2, l2).numpy()

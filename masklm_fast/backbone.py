@@ -9,7 +9,9 @@ merged into the weights, made bidirectional the way MaskLM trained it:
 
 Input: the input embeddings (the reference package computes them: token rows plus card-control vectors) and the length of each row of a
 right-padded batch. Output: the last hidden state. The cross-chunk recurrence of the delta rule is a `scan`, so the exported graph has an
-ONNX Loop and accepts any sequence length.
+ONNX Loop and accepts any sequence length. For the export, `use_fused_attention()` switches the attention to one custom op that becomes
+ONNX Runtime's com.microsoft.MultiHeadAttention: on the CPU it runs tiled (no T x T score matrix in memory), and it takes no key mask, so
+the exported graph is for rows without padding (one sequence per call, as masklm_fast.light runs it).
 
 The layer code follows transformers' modeling_qwen3_5.py (5.20.2, Apache 2.0) and the reference package's qwen35.py."""
 from __future__ import annotations
@@ -66,6 +68,46 @@ class RMSNorm(nn.Module):
         return (y * (1.0 + self.weight.float())).to(x.dtype)
 
 
+@torch.library.custom_op("masklm_fast::attention", mutates_args=())
+def fused_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, num_heads: int, scale: float) -> torch.Tensor:
+    """Bidirectional attention without a mask on (B, T, num_heads * D) tensors (keys and values already repeated to num_heads): what
+    com.microsoft.MultiHeadAttention computes. Exported as that op (see onnx_translations)."""
+    B, T, HD = q.shape
+    D = HD // num_heads
+
+    def heads(t):
+        return t.reshape(B, t.shape[1], num_heads, D).transpose(1, 2)
+    o = F.scaled_dot_product_attention(heads(q), heads(k), heads(v), scale=scale)
+    return o.transpose(1, 2).reshape(B, T, HD).contiguous()
+
+
+@fused_attention.register_fake
+def _fused_attention_fake(q, k, v, num_heads, scale):
+    return torch.empty_like(q)
+
+
+def onnx_translations() -> dict:
+    """custom_translation_table for torch.onnx.export: masklm_fast::attention -> com.microsoft.MultiHeadAttention (no mask, not
+    unidirectional), which ONNX Runtime runs on the CPU with its tiled flash-attention kernel."""
+    from onnx import defs
+    from onnxscript import values
+    if not defs.has("MultiHeadAttention", 1, "com.microsoft"):
+        # onnx has no schemas for ONNX Runtime's contrib ops and the exporter needs one: register the part this call uses (ONNX Runtime
+        # checks the node against its own, complete schema when it loads the model)
+        P, A = defs.OpSchema.FormalParameter, defs.OpSchema.Attribute
+        defs.register_schema(defs.OpSchema(
+            "MultiHeadAttention", "com.microsoft", 1,
+            inputs=[P("query", "T"), P("key", "T"), P("value", "T")], outputs=[P("output", "T")],
+            type_constraints=[("T", ["tensor(float)"], "")],
+            attributes=[A("num_heads", defs.OpSchema.AttrType.INT, "number of heads"),
+                        A("scale", defs.OpSchema.AttrType.FLOAT, "scale of Q K^T")]))
+    mha = values.Opset("com.microsoft", 1).MultiHeadAttention
+
+    def attention(q, k, v, num_heads: int, scale: float):
+        return mha(q, k, v, num_heads=num_heads, scale=scale)
+    return {torch.ops.masklm_fast.attention.default: attention}
+
+
 def rotate_half(x):
     h = x.shape[-1] // 2
     return torch.cat((-x[..., h:], x[..., :h]), -1)
@@ -81,6 +123,7 @@ class Attention(nn.Module):
         self.o_proj = nn.Linear(c.n_heads * c.head_dim, c.hidden, bias=False)
         self.q_norm = RMSNorm(c.head_dim, c.eps)
         self.k_norm = RMSNorm(c.head_dim, c.eps)
+        self.fused = False
 
     def forward(self, x, cos, sin, key_bias):
         c = self.c
@@ -96,8 +139,14 @@ class Attention(nn.Module):
         rep = c.n_heads // c.n_kv_heads
         k = k.repeat_interleave(rep, dim=1)
         v = v.repeat_interleave(rep, dim=1)
-        o = F.scaled_dot_product_attention(q, k, v, attn_mask=key_bias, scale=c.head_dim ** -0.5)
-        o = o.transpose(1, 2).reshape(B, T, c.n_heads * c.head_dim) * torch.sigmoid(gate)
+        if self.fused:   # rows without padding only: no key mask
+            def flat(t):
+                return t.transpose(1, 2).reshape(B, T, c.n_heads * c.head_dim)
+            o = fused_attention(flat(q), flat(k), flat(v), c.n_heads, c.head_dim ** -0.5)
+        else:
+            o = F.scaled_dot_product_attention(q, k, v, attn_mask=key_bias, scale=c.head_dim ** -0.5)
+            o = o.transpose(1, 2).reshape(B, T, c.n_heads * c.head_dim)
+        o = o * torch.sigmoid(gate)
         return self.o_proj(o)
 
 
@@ -275,6 +324,13 @@ class Backbone(nn.Module):
         for m in self.modules():
             if isinstance(m, GatedDeltaNet):
                 m.scan_fn = scan if on else None
+        return self
+
+    def use_fused_attention(self, on: bool = True):
+        """Attention as one op without a key mask (exported as com.microsoft.MultiHeadAttention): only for rows without padding."""
+        for m in self.modules():
+            if isinstance(m, Attention):
+                m.fused = on
         return self
 
     def forward(self, inputs_embeds, lengths):
