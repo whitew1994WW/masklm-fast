@@ -15,8 +15,8 @@ Extraction from text with task cards, on your own machine, from one compact mode
 
 ---
 
-> **Status: preview.** The code works and is tested; the speed table below is being completed, and the compact model folder is not
-> hosted yet (build it yourself in about five minutes, see [Build the compact model](#build-the-compact-model)).
+> **Status: preview.** The code works and is tested. The compact model folder is not hosted yet: build it yourself in about five
+> minutes, see [Build the compact model](#build-the-compact-model).
 
 ## What it does
 
@@ -30,7 +30,8 @@ masklm-fast replaces only the backbone:
 - **Everything else is the reference code**: the cards, the decode, the decode profiles and the post-processing are the `masklm`
   package's own, so `load()` returns the same `MaskLM` object with the same `extract` API.
 - **Checked against the reference.** The merged backbone matches the reference backbone to a relative difference of 1e-6 (float32) and
-  4e-4 (float16 storage) at the last hidden state; on 12 test documents (334 objects) every object, span and field is the same.
+  4e-4 (float16 storage) at the last hidden state. On 60 test documents (1,305 objects) every object, span and field is the same
+  except one object at the confidence threshold (see [Speed](#speed)).
 
 masklm-fast is for CPUs. On a machine with a CUDA GPU, use the reference package's GPU path (bf16, flash-attention and fused
 DeltaNet kernels; see the GPU line in the speed table).
@@ -74,7 +75,8 @@ for o in result:
         print("   ", name, f.text, f.span)
 ```
 
-`model.extract_batch(texts, cards)` reads several texts with the same cards. Everything the model card says about `extract` (thresholds,
+The first `load()` after installing is slower (about a minute more), because PyTorch compiles a few small pieces of the heads and caches
+them; the first `extract()` call also warms up. `model.extract_batch(texts, cards)` reads several texts with the same cards. Everything the model card says about `extract` (thresholds,
 overlap, long texts, decode profiles, post-processing) holds unchanged: `load(path, profile="fast")` selects a decode profile.
 
 ## Cards
@@ -95,19 +97,25 @@ The full card format, the output format and the limitations are on the [model ca
 ## Speed
 
 Intel Core i7-14700 (20 cores), 64 GB RAM, Windows 11; NVIDIA RTX 4070 Ti SUPER for the GPU row. Same model, same documents
-(60 short documents with their cards, 49.5k characters), warm disk cache, one warm-up decode before each timed pass.
+(60 short documents with their cards, 49.5k characters); before each timed pass, one warm-up decode of the first 10 documents.
 
 | Path | Device | Threads | Load | Decode | Model download |
 |---|---|---|---|---|---|
-| reference `masklm` (PyTorch, float32) | CPU | 8 | 18.8 s | 866 s (0.07 docs/s) | 1.97 GB + 1.7 GB base model |
-| **masklm-fast** (ONNX Runtime, float16 weights, float32 compute) | CPU | 8 | 13.5 s | *being measured* | 1.67 GB |
-| reference `masklm` (bf16, flash-attention, fla) | GPU | – | 42.9 s | 18.6 docs/s ¹ | 1.97 GB + 1.7 GB base model |
+| reference `masklm` (PyTorch, float32) | CPU | 8 | 11-19 s ¹ | 811 s (0.074 docs/s) | 1.97 GB + 1.7 GB base model |
+| **masklm-fast** (ONNX Runtime, float16 weights, float32 compute) | CPU | 8 | 13-28 s ¹ | **198 s (0.30 docs/s), 4.1× faster** | 1.67 GB |
+| reference `masklm` (bf16, flash-attention, fla) | GPU | – | 43 s | 18.6 docs/s ² | 1.97 GB + 1.7 GB base model |
 
-¹ Measured on 1,118 documents of the same kind (the 60 above are the first 60 of them): 60.0 s.
+The two CPU rows were timed back to back on an otherwise idle machine, and give the same output on 59 of the 60 documents. On the
+60th, the reference keeps one object at the confidence threshold (0.40) and masklm-fast drops it, so token F1 against the reference is
+0.9999.
 
-Backbone alone, one sequence per call, on the same CPU (8 threads, 27 sequences of 84-445 tokens): PyTorch float32 219 tokens/s,
-ONNX Runtime float32 344 tokens/s, ONNX Runtime with float16 weights 335 tokens/s. The reference CPU path runs padded batches: on these
-documents it processes about twice as many tokens as the text has.
+¹ Load times vary with the disk cache and between runs. ² Measured on 1,118 documents of the same kind, of which the 60 above are the
+first 60: 60.0 s.
+
+Where the time goes: on the CPU, the backbone takes over 99 % of the decode on both paths. The reference runs it in padded batches
+(180k tokens for these 60 documents), masklm-fast one document at a time (73k tokens, the text itself) and 1.7× faster per token (379 against 224 tokens/s).
+Backbone alone, one sequence per call (8 threads, 27 sequences of 84-445 tokens): PyTorch float32 219 tokens/s, ONNX Runtime float32
+344 tokens/s, ONNX Runtime with float16 weights 335 tokens/s.
 
 Integer quantisation was tried and left out: dynamic int8 (int8 activations) moved the last hidden state by 15 % (relative L2) and 8-bit
 weight-only quantisation by 1.8 % while running slower than float32. Float16 storage moves it by 0.04 %.
