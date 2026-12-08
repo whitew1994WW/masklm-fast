@@ -92,6 +92,51 @@ def fp16_weights(src: str, dst: str, min_elems: int = 4096) -> int:
     return len(casts)
 
 
+def strip_debug_info(path: str) -> int:
+    """Remove what the exporter writes for debugging into the graph: every node's metadata (stack traces with the builder's file paths,
+    module names) and doc strings, in the main graph, the Loop bodies and the functions. The weights (external data) are not touched;
+    the computation is unchanged. Returns the number of metadata entries removed."""
+    import onnx
+    m = onnx.load(path, load_external_data=False)
+    n_removed = 0
+
+    def clean_graph(g):
+        nonlocal n_removed
+        g.doc_string = ""
+        if hasattr(g, "metadata_props"):
+            n_removed += len(g.metadata_props)
+            del g.metadata_props[:]
+        for vi in list(g.input) + list(g.output) + list(g.value_info):
+            vi.doc_string = ""
+            if hasattr(vi, "metadata_props"):
+                n_removed += len(vi.metadata_props)
+                del vi.metadata_props[:]
+        clean_nodes(g.node)
+
+    def clean_nodes(nodes):
+        nonlocal n_removed
+        for nd in nodes:
+            n_removed += len(nd.metadata_props)
+            del nd.metadata_props[:]
+            nd.doc_string = ""
+            for at in nd.attribute:
+                if at.HasField("g"):
+                    clean_graph(at.g)
+                for sg in at.graphs:
+                    clean_graph(sg)
+
+    clean_graph(m.graph)
+    for f in m.functions:
+        f.doc_string = ""
+        if hasattr(f, "metadata_props"):
+            n_removed += len(f.metadata_props)
+            del f.metadata_props[:]
+        clean_nodes(f.node)
+    m.doc_string = ""
+    onnx.save(m, path)
+    return n_removed
+
+
 def hide_cuda_probes(torch):
     """With CUDA_VISIBLE_DEVICES="" on a machine with a GPU, torch.export's Triton probes index an empty device list; the build runs on the
     CPU, so tell torch there is no CUDA device."""
@@ -176,6 +221,7 @@ def main(argv=None):
     if a.weights == "fp32":
         onnx.save(onnx.load(fp32), final, save_as_external_data=True, location="backbone.onnx.data")
     rep["convert_s"] = round(time.time() - t, 1)
+    rep["debug_info_removed"] = strip_debug_info(final)
     mo = onnx.load(final, load_external_data=False)
     for k, v in meta.items():
         e = mo.metadata_props.add()

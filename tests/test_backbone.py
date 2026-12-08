@@ -97,7 +97,18 @@ def test_onnx_export_matches_torch(tmp_path, fused):
                              output_names=["hidden"], opset_version=21, custom_translation_table=onnx_translations() if fused else None)
     path = str(tmp_path / "tiny.onnx")
     prog.save(path)
-    ops = {n.op_type for n in onnx.load(path).graph.node}
+    from masklm_fast.build import strip_debug_info
+    assert strip_debug_info(path) > 0      # the exporter's stack traces and module names; the checks below run on the stripped graph
+
+    def nodes(g):
+        for nd in g.node:
+            yield nd
+            for at in nd.attribute:
+                for sg in ([at.g] if at.HasField("g") else []) + list(at.graphs):
+                    yield from nodes(sg)
+    model = onnx.load(path)
+    assert not any(nd.metadata_props or nd.doc_string for nd in nodes(model.graph))
+    ops = {n.op_type for n in model.graph.node}
     assert ("MultiHeadAttention" in ops) == fused
     s = ort.InferenceSession(path, providers=["CPUExecutionProvider"])
     cases = (((2, 150), [150, 150]), ((1, 33), [33]), ((1, 257), [257])) if fused else         (((2, 150), [150, 97]), ((1, 33), [33]), ((3, 257), [257, 1, 200]))
