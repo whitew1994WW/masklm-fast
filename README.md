@@ -15,8 +15,9 @@ Extraction from text with task cards, on your own machine, from one compact mode
 
 ---
 
-> **Status: preview.** The code works and is tested. The compact model folder is not hosted yet: build it yourself in about five
-> minutes, see [Build the compact model](#build-the-compact-model).
+> **Status: preview.** The code works and is tested. The compact model folder is in the model repository's `onnx/` folder, but its
+> `config.json` there still needs a fix: until then `load("mask-lm/MaskLM-0.8B")` fails with the published `masklm` package. Build
+> the folder yourself in about five minutes ([Build the compact model](#build-the-compact-model)) and pass its path to `load()`.
 
 ## What it does
 
@@ -32,11 +33,13 @@ masklm-fast replaces only the backbone:
 - **Everything else is the reference code**: the cards, the decode, the decode profiles and the post-processing are the `masklm`
   package's own, so `load()` returns the same `MaskLM` object with the same `extract` API.
 - **Checked against the reference.** The merged backbone matches the reference backbone to a relative difference of 1e-6 (float32) and
-  4e-4 (float16 storage) at the last hidden state. On 60 test documents (1,305 objects) every object, span and field is the same
-  except one object at the confidence threshold (see [Speed](#speed)).
+  4e-4 (float16 storage) at the last hidden state. On 203 development documents with their cards, 202 give the same objects, spans
+  and fields as the reference package on the CPU (1,199 objects); on the 203rd, one field of one record has a different span (token
+  F1 against the reference 0.9998).
 
 masklm-fast is for CPUs. On a machine with a CUDA GPU, use the reference package's GPU path (bf16, flash-attention and fused
-DeltaNet kernels; see the GPU line in the speed table).
+DeltaNet kernels). `load(..., device="cuda")` runs the compact folder on ONNX Runtime's CUDA provider (with `onnxruntime-gpu`
+installed), but the reference GPU path is 3.6× faster (see the GPU rows in the speed table).
 
 ## Install
 
@@ -56,7 +59,7 @@ pip install "masklm-fast @ git+https://github.com/whitew1994WW/masklm-fast"
 from masklm import Card, Field
 from masklm_fast import load
 
-model = load("masklm-0.8b-fast")          # the compact model folder (see below); threads=8 by default
+model = load("mask-lm/MaskLM-0.8B")       # downloads its onnx/ folder (1.63 GB) and the tokenizer (23 MB) once; threads=8 by default
 print(model.info()["path"]["backbone_runner"])   # "onnxruntime"
 
 text = "Invoice 4711 from Northwind Ltd, dated 3 March 2025, total EUR 1,250.00. Contact: Ada Lovelace."
@@ -77,9 +80,11 @@ for o in result:
         print("   ", name, f.text, f.span)
 ```
 
-The first `load()` after installing is slower (about a minute more), because PyTorch compiles a few small pieces of the heads and caches
-them; the first `extract()` call also warms up. `model.extract_batch(texts, cards)` reads several texts with the same cards. Everything the model card says about `extract` (thresholds,
-overlap, long texts, decode profiles, post-processing) holds unchanged: `load(path, profile="fast")` selects a decode profile.
+`load()` also takes the path of a local compact folder (for one you built yourself, see [below](#build-the-compact-model)), and
+`revision=` pins a commit of the model repository. The first `load()` after installing is slower (about a minute more), because PyTorch
+compiles a few small pieces of the heads and caches them; the first `extract()` call also warms up. `model.extract_batch(texts, cards)`
+reads several texts with the same cards. Everything the model card says about `extract` (thresholds, overlap, long texts, decode
+profiles, post-processing) holds unchanged: `load(path, profile="fast")` selects a decode profile.
 
 ## Cards
 
@@ -98,24 +103,28 @@ The full card format, the output format and the limitations are on the [model ca
 
 ## Speed
 
-Intel Core i7-14700 (20 cores), 64 GB RAM, Windows 11; NVIDIA RTX 4070 Ti SUPER for the GPU row. Same model, same documents
+Intel Core i7-14700 (20 cores), 64 GB RAM, Windows 11; NVIDIA RTX 4070 Ti SUPER for the GPU rows. Same model, same documents
 (60 short documents with their cards, 49.5k characters); before each timed pass, one warm-up decode of the first 10 documents.
 
 | Path | Device | Threads | Load | Decode | Model download |
 |---|---|---|---|---|---|
-| reference `masklm` (PyTorch, float32) | CPU | 8 | 11-19 s ¹ | 811 s (0.074 docs/s) | 1.97 GB + 1.7 GB base model |
-| **masklm-fast** (ONNX Runtime, float16 weights, float32 compute) | CPU | 8 | 13-28 s ¹ | **198 s (0.30 docs/s), 4.1× faster** | 1.63 GB + 23 MB tokenizer |
-| reference `masklm` (bf16, flash-attention, fla) | GPU | – | 43 s | 18.6 docs/s ² | 1.97 GB + 1.7 GB base model |
+| reference `masklm` (PyTorch, float32) | CPU | 8 | 8-12 s ¹ | 537 s / 878 s (0.11 / 0.07 docs/s) | 1.97 GB + 1.7 GB base model |
+| **masklm-fast** (ONNX Runtime, float16 weights, float32 compute) | CPU | 8 | 8-29 s ¹ | **199 s / 284 s (0.30 / 0.21 docs/s): 2.7× / 3.1× faster** | 1.63 GB + 23 MB tokenizer |
+| reference `masklm` (bf16, flash-attention, fla) | GPU | – | 15 s | 21.4 docs/s ² | 1.97 GB + 1.7 GB base model |
+| masklm-fast, ONNX Runtime's CUDA provider (TF32) | GPU | – | 8 s | 5.9 docs/s ² | 1.63 GB + 23 MB tokenizer |
 
-The two CPU rows were timed back to back on an otherwise idle machine, and give the same output on 59 of the 60 documents. On the
-60th, the reference keeps one object at the confidence threshold (0.40) and masklm-fast drops it, so token F1 against the reference is
-0.9999.
+The two CPU rows were timed as two pairs, each back to back on an otherwise idle machine: the first pair masklm-fast first, the second
+the reference first. The machine ran both paths slower during the second pair, so the speed-up is given per pair. Both paths give the
+same output on 59 of the 60 documents in both pairs. On the 60th, the reference keeps one object at the confidence threshold (0.40)
+and masklm-fast drops it, so token F1 against the reference is 0.9999.
 
 ¹ Load times vary with the disk cache and between runs. ² Measured on 1,118 documents of the same kind, of which the 60 above are the
-first 60: 60.0 s.
+first 60: 52.3 s and 189.7 s. The two GPU paths give the same output on 1,007 of the 1,118 documents. Against the CPU reference on the
+first 60, masklm-fast on the GPU gives the same output on 57 and the reference GPU path (bf16) on 47.
 
-Where the time goes: on the CPU, the backbone takes over 99 % of the decode on both paths. The reference runs it in padded batches
-(180k tokens for these 60 documents), masklm-fast one document at a time (73k tokens, the text itself) and 1.7× faster per token (379 against 224 tokens/s).
+Where the time goes: on the CPU, the backbone takes over 97 % of the decode on both paths. The reference runs it in padded batches
+(180k tokens for these 60 documents), masklm-fast one document at a time (73k tokens, the text itself) and 1.1-1.3× faster per token
+(377 against 338 tokens/s in the first pair, 264 against 207 in the second).
 Backbone alone, one sequence per call (8 threads, 27 sequences of 84-445 tokens): PyTorch float32 219 tokens/s, ONNX Runtime float32
 344 tokens/s, ONNX Runtime with float16 weights 335 tokens/s.
 
@@ -127,6 +136,8 @@ Integer quantisation was tried and left out: dynamic int8 (int8 activations) mov
 weight-only quantisation by 1.8 % while running slower than float32. Float16 storage moves it by 0.04 %.
 
 ## Build the compact model
+
+The `onnx/` folder of the model repository was built this way; you need this only to rebuild it.
 
 ```bash
 pip install "masklm-fast[build] @ git+https://github.com/whitew1994WW/masklm-fast"
