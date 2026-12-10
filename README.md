@@ -15,9 +15,8 @@ Extraction from text with task cards, on your own machine, from one compact mode
 
 ---
 
-> **Status: preview.** The code works and is tested. The compact model folder is in the model repository's `onnx/` folder, but its
-> `config.json` there still needs a fix: until then `load("mask-lm/MaskLM-0.8B")` fails with the published `masklm` package. Build
-> the folder yourself in about five minutes ([Build the compact model](#build-the-compact-model)) and pass its path to `load()`.
+> **Status: early release.** Tested end to end from a clean install on Windows 11 and Linux (Debian 13), with Python 3.12, PyTorch 2.15 and
+> ONNX Runtime 1.32. macOS has not been tested.
 
 ## What it does
 
@@ -51,7 +50,9 @@ pip install -e ./MaskLM-0.8B
 pip install "masklm-fast @ git+https://github.com/whitew1994WW/masklm-fast"
 ```
 
-(On Windows PowerShell, set `$env:GIT_LFS_SKIP_SMUDGE = "1"` before the clone.) Python 3.10 or newer.
+(On Windows PowerShell, set `$env:GIT_LFS_SKIP_SMUDGE = "1"` before the clone.) Python 3.10 or newer. On Linux, PyTorch from PyPI brings
+several gigabytes of CUDA libraries; for a CPU-only install, run `pip install torch --index-url https://download.pytorch.org/whl/cpu`
+first.
 
 ## Quick start
 
@@ -137,7 +138,8 @@ weight-only quantisation by 1.8 % while running slower than float32. Float16 sto
 
 ## Build the compact model
 
-The `onnx/` folder of the model repository was built this way; you need this only to rebuild it.
+The `onnx/` folder of the model repository was built this way; you need this only to rebuild it. A rebuild gives the same weight files
+byte for byte; the graph file `backbone.onnx` can differ between PyTorch versions.
 
 ```bash
 pip install "masklm-fast[build] @ git+https://github.com/whitew1994WW/masklm-fast"
@@ -175,11 +177,16 @@ ONNX graph; the heads come from `heads.safetensors`.
 
 ## Tests
 
+With the `masklm` package installed as above:
+
 ```bash
-pip install "masklm-fast[test] @ git+https://github.com/whitew1994WW/masklm-fast"
+git clone https://github.com/whitew1994WW/masklm-fast
+cd masklm-fast
+pip install -e ".[test]"
 pytest tests                                                     # unit tests on a tiny random backbone (no download)
-MASKLM_FAST_PACKAGE=masklm-0.8b-fast pytest tests                # + the compact folder: hashes, extraction, batches
-MASKLM_FAST_PACKAGE=masklm-0.8b-fast MASKLM_RELEASE=mask-lm/MaskLM-0.8B pytest tests   # + the same output as the reference on a CPU
+hf download mask-lm/MaskLM-0.8B --include "onnx/*" --local-dir compact
+MASKLM_FAST_PACKAGE=compact pytest tests                         # + the compact folder: hashes, extraction, batches
+MASKLM_FAST_PACKAGE=compact MASKLM_RELEASE=mask-lm/MaskLM-0.8B pytest tests   # + the same output as the reference on a CPU
 ```
 
 ## Licence
