@@ -1,14 +1,15 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "masklm-fast"
 version = "0.1.0.dev0"
-description = "Fast local inference for MaskLM-0.8B: the backbone on ONNX Runtime, a compact model file, no backbone download"
+description = "Run MaskLM-0.8B on an ordinary PC, without a GPU: the model on ONNX Runtime, one 1.6 GB download"
 readme = "README.md"
 requires-python = ">=3.10"
-license = {text = "Apache-2.0"}
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 authors = [{name = "William White"}]
 dependencies = [
   "onnxruntime>=1.22",
