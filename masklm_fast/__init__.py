@@ -1,35 +1,37 @@
-"""masklm-fast: MaskLM-0.8B on a CPU with ONNX Runtime, from one compact model folder.
+"""masklm-fast: MaskLM-0.8B as one ONNX model, run with ONNX Runtime. No PyTorch.
 
-    from masklm_fast import load
-    from masklm import Card, Field
+    from masklm_fast import Card, Field, load
 
-    model = load("masklm-0.8b-fast")          # a folder made by `python -m masklm_fast.build`, or a Hugging Face repo id
-    result = model.extract(text, [Card("person", "the name of a person")])
-
-`load` returns the reference package's own `masklm.MaskLM`: `extract`, `extract_batch`, cards, decode profiles and post-processing are
-unchanged; only the backbone runs on ONNX Runtime."""
+    model = load()                        # downloads the model once (1.6 GB), or load("a/folder") with its files
+    result = model.extract(text, [Card("person", "the name of a person")])"""
 from __future__ import annotations
 
 import os
 
-__version__ = "0.1.0.dev0"
-__all__ = ["load"]
+from .cards import Card, CardError, Extraction, Field, FieldResult, Result, Span
+
+__version__ = "0.2.0"
+__all__ = ["load", "Card", "Field", "CardError", "Result", "Extraction", "FieldResult", "Span"]
 
 
-def load(path_or_repo: str, *, threads: int | None = None, profile: str | None = None, revision: str | None = None,
-         providers: list | None = None, subfolder: str = "onnx", device: str = "cpu", backbone: str | None = None):
-    """path_or_repo: a compact model folder (config.json, heads.safetensors, backbone.onnx + .data) or a Hugging Face repo id
-    holding one in `subfolder` (default "onnx", as in mask-lm/MaskLM-0.8B; only that folder is downloaded; "" for a repo whose root is
-    the folder). threads: CPU threads for ONNX Runtime and PyTorch (default: min(8, cpu count)). profile: a decode profile of config.json
-    (default "default", the profile behind the reported numbers). device: "cpu", or "cuda" with onnxruntime-gpu installed.
-    The tokenizer is not in the folder: it is fetched once from the base model's repository at the revision config.json pins (about
-    23 MB, no weights); backbone: a local folder with the base model's config.json and tokenizer files instead."""
-    from .light import load_light
-    path = path_or_repo
-    if not os.path.isdir(path):
+def load(path_or_repo: str = "mask-lm/MaskLM-0.8B", *, profile: str | None = None, threads: int | None = None, revision: str | None = None,
+         subfolder: str = "onnx", device: str = "cpu", providers: list | None = None):
+    """path_or_repo: a Hugging Face repo id, or a folder that holds the model's files (itself or in `subfolder`). From a repo only the five files
+    the model needs are downloaded, once. profile: "default" reads the text once per card, "fast" up to 12 cards at once. threads: CPU threads
+    (default: 8, or the number of logical processors if lower). revision: a commit of the repo. device: "cpu", or "cuda" with onnxruntime-gpu
+    installed; providers: ONNX Runtime providers in place of it."""
+    from .model import FILES, MaskLM
+    if device not in ("cpu", "cuda"):
+        raise ValueError("device must be 'cpu' or 'cuda'")
+    folder = path_or_repo
+    if not os.path.isdir(folder):
         from huggingface_hub import snapshot_download
-        path = snapshot_download(path_or_repo, revision=revision, allow_patterns=[f"{subfolder}/*"] if subfolder else None)
-    if subfolder and not os.path.exists(os.path.join(path, "backbone.onnx")) and os.path.exists(os.path.join(path, subfolder, "backbone.onnx")):
-        path = os.path.join(path, subfolder)
-    threads = threads or min(8, os.cpu_count() or 1)
-    return load_light(path, threads=threads, profile=profile, providers=providers, device=device, backbone=backbone)
+        folder = snapshot_download(path_or_repo, revision=revision, allow_patterns=[f"{subfolder}/{f}" if subfolder else f for f in FILES])
+    if subfolder and not os.path.exists(os.path.join(folder, "model.onnx")) and os.path.isdir(os.path.join(folder, subfolder)):
+        folder = os.path.join(folder, subfolder)
+    if device == "cuda" and providers is None:
+        providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
+    model = MaskLM(folder, threads=threads, profile=profile, providers=providers)
+    if device == "cuda" and model.session.get_providers()[0] != "CUDAExecutionProvider":
+        raise RuntimeError("ONNX Runtime did not start its CUDA provider; install onnxruntime-gpu for your CUDA version")
+    return model

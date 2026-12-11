@@ -4,7 +4,8 @@ The chunked gated delta rule is checked against the token-by-token recurrence it
 tokens, the fused attention op must compute the masked attention on rows without padding, and the exported ONNX graphs (the scan form of
 the recurrence, an ONNX Loop; plain or fused attention) must match the PyTorch module."""
 import pytest
-import torch
+
+torch = pytest.importorskip("torch", reason="the backbone's tests need the [build] extra")
 
 from masklm_fast.backbone import CHUNK, Backbone, BackboneConfig, _ut_inverse, gated_delta
 

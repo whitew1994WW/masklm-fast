@@ -4,28 +4,31 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "masklm-fast"
-version = "0.1.0.dev0"
-description = "Run MaskLM-0.8B on an ordinary PC, without a GPU: the model on ONNX Runtime, one 1.6 GB download"
+version = "0.2.0"
+description = "Run MaskLM-0.8B on an ordinary PC, without a GPU and without PyTorch: the whole model as one ONNX graph"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 authors = [{name = "William White"}]
 dependencies = [
-  "onnxruntime>=1.22",
-  "numpy>=2.0",
-  "safetensors>=0.8",
-  "huggingface_hub>=1.0",
-  # and the masklm package of the model repository (heads, decode, post-processing); see README.md, "Install"
+  "onnxruntime>=1.22,!=1.24.1",    # 1.24.1 refuses weight files behind symbolic links, as in the Hugging Face cache on Linux
+  "numpy>=1.26",
+  "tokenizers>=0.21",
+  "huggingface_hub>=0.30",
 ]
 
 [project.optional-dependencies]
-build = ["onnx>=1.18", "onnxscript>=0.3"]
-test = ["pytest>=8", "onnx>=1.18", "onnxscript>=0.3"]
+test = ["pytest>=8"]
+# to rebuild the ONNX model; also needs the masklm package of the model repository, see README.md
+build = ["torch>=2.9", "safetensors>=0.5", "onnx>=1.18", "onnxscript>=0.3"]
 
 [project.urls]
 Homepage = "https://mask-lm.com"
 Model = "https://huggingface.co/mask-lm/MaskLM-0.8B"
+
+[tool.pytest.ini_options]
+filterwarnings = ["error::RuntimeWarning"]
 
 [tool.setuptools.packages.find]
 include = ["masklm_fast*"]

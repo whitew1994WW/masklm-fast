@@ -11,12 +11,11 @@ Input: the input embeddings (the reference package computes them: token rows plu
 right-padded batch. Output: the last hidden state. The cross-chunk recurrence of the delta rule is a `scan`, so the exported graph has an
 ONNX Loop and accepts any sequence length. For the export, `use_fused_attention()` switches the attention to one custom op that becomes
 ONNX Runtime's com.microsoft.MultiHeadAttention: on the CPU it runs tiled (no T x T score matrix in memory), and it takes no key mask, so
-the exported graph is for rows without padding (one sequence per call, as masklm_fast.light runs it).
+the exported graph is for rows without padding (one sequence per call, as masklm_fast/model.py runs it).
 
 The layer code follows transformers' modeling_qwen3_5.py (5.20.2, Apache 2.0) and the reference package's qwen35.py."""
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass, field
 
 import torch

@@ -1,9 +1,9 @@
-"""Build the compact masklm-fast model folder from a MaskLM release (config.json + model.safetensors, as on the Hugging Face model repo).
+"""Build the ONNX model folder from a MaskLM release (config.json + model.safetensors, as on the Hugging Face model repo).
 
     python -m masklm_fast.build --release mask-lm/MaskLM-0.8B --out masklm-0.8b-fast [--weights fp16|fp32]
 
 --release: a Hugging Face repo id or a local folder. Needs the `masklm` package of the model repository, `pip install masklm-fast[build]`
-(onnx, onnxscript) and, once, the Qwen backbone the release pins (downloaded on first use). About 5 minutes and 20 GB of RAM on a CPU.
+(PyTorch, onnx, onnxscript) and, once, the Qwen backbone the release pins (downloaded on first use). About 5 minutes and 20 GB of RAM on a CPU.
 Steps:
 1. load the reference model on the CPU (float32, its exact path);
 2. merge every LoRA adapter into the backbone weights (W + scaling * B @ A, float32) and fold the added-token deltas into the embedding
@@ -14,8 +14,10 @@ Steps:
    weight is stored as float16 with a Cast in front, which ONNX Runtime folds into float32 constants when the session starts: half the file,
    float32 arithmetic; then run the file in ONNX Runtime on the probe and check it against the reference backbone again. (Int8 was tried and left out: dynamic int8 moved the last hidden state by 15 % relative L2, 8-bit weight-only by 1.8 %
    and ran slower; float16 storage moves it by 0.04 %.)
-5. write heads.safetensors (every tensor outside the backbone) and config.json (the release config plus a "masklm_fast" section). The
-   backbone's config and tokenizer files are not copied: the loader fetches them at the revision config.json pins (masklm_fast.light)."""
+5. export the heads (every tensor outside the backbone; masklm_fast/heads.py) and join them with the backbone into one graph, model.onnx;
+6. write tokenizer.json (the base model's tokenizer with the model's own tokens) and config.json (the release config plus a "masklm_fast"
+   section with the files' sha256);
+7. check the finished folder, run without PyTorch code, against the reference model's answer to one text."""
 from __future__ import annotations
 
 import argparse
@@ -24,6 +26,26 @@ import json
 import os
 import shutil
 import time
+
+
+PARTS = ("backbone.onnx", "heads.safetensors")
+PROBE = "Invoice 4711 from Northwind Ltd, dated 3 March 2025, total EUR 1,250.00. Contact: Ada Lovelace. The goods were delivered late."
+
+
+def probe_cards():
+    from .cards import Card, Field
+    return [Card("person", "the name of a person"), Card("complaint", "a sentence that reports a problem", granularity="sentence"),
+            Card("invoice", "an invoice", grouping="instances", fields=[Field("number", "the invoice number"), Field("supplier", "the company that issued the invoice"),
+                                                                      Field("date", "the invoice date"), Field("total", "the amount to pay")])]
+
+
+def same_answer(a, b, tol: float = 0.01) -> bool:
+    """two results (to_dict) with the same objects, spans and fields, and confidences within tol"""
+    if isinstance(a, dict) and isinstance(b, dict):
+        return all(same_answer(a.get(k), b.get(k), tol) for k in set(a) | set(b) if k != "link")
+    if isinstance(a, (list, tuple)) and isinstance(b, (list, tuple)):
+        return len(a) == len(b) and all(same_answer(x, y, tol) for x, y in zip(a, b))
+    return abs(a - b) <= tol if isinstance(a, float) and isinstance(b, float) else a == b
 
 
 def sha256(path: str) -> str:
@@ -135,6 +157,21 @@ def strip_debug_info(path: str) -> int:
     return n_removed
 
 
+def write_config(folder: str, release_config: dict, weights: str, hidden: int, keep_parts: bool) -> list[str]:
+    """config.json of the folder: the release's, plus a "masklm_fast" section with the sha256 of every file. -> the folder's files"""
+    from masklm_fast.model import FILES
+    files = [*FILES, *(PARTS if keep_parts else ())]
+    cfg = {k: v for k, v in release_config.items() if k not in ("weights", "weights_sha256", "masklm_fast")}
+    if keep_parts:   # what masklm-fast 0.1 reads
+        cfg["weights"] = "heads.safetensors"
+    cfg["masklm_fast"] = {"model": "model.onnx", **({"backbone_onnx": "backbone.onnx"} if keep_parts else {}), "weights": weights,
+                          "attention": "com.microsoft.MultiHeadAttention", "hidden": hidden,
+                          "files": {f: sha256(os.path.join(folder, f)) for f in files if f != "config.json"}}
+    with open(os.path.join(folder, "config.json"), "w", encoding="utf-8", newline="\n") as f:
+        json.dump(cfg, f, indent=1)
+    return files
+
+
 def hide_cuda_probes(torch):
     """With CUDA_VISIBLE_DEVICES="" on a machine with a GPU, torch.export's Triton probes index an empty device list; the build runs on the
     CPU, so tell torch there is no CUDA device."""
@@ -154,7 +191,8 @@ def main(argv=None):
     ap.add_argument("--weights", default="fp16", choices=["fp16", "fp32"],
                     help="how the ONNX file stores the weights; the arithmetic is float32 either way")
     ap.add_argument("--threads", type=int, default=8)
-    ap.add_argument("--keep_fp32", action="store_true", help="also keep the float32 ONNX file")
+    ap.add_argument("--keep_fp32", action="store_true", help="also keep the backbone's float32 ONNX file")
+    ap.add_argument("--keep_parts", action="store_true", help="also keep the backbone's own graph and the heads' weights, which masklm-fast 0.1 loads")
     a = ap.parse_args(argv)
     if not os.path.isdir(a.release):
         from huggingface_hub import snapshot_download
@@ -165,6 +203,7 @@ def main(argv=None):
     if os.environ.get("CUDA_VISIBLE_DEVICES") == "":
         hide_cuda_probes(torch)
     from masklm import MaskLM
+    from masklm_fast import load
     from masklm_fast.backbone import BackboneConfig, IdsBackbone, load_merged_state, onnx_translations
     rep = {"release": a.release}
     t = time.time()
@@ -193,6 +232,10 @@ def main(argv=None):
     rep["probe_rel_l2"] = float((got - ref).norm() / ref.norm())
     if rep["probe_rel_l2"] > 1e-4:
         raise SystemExit(f"the merged backbone does not match the reference (relative L2 {rep['probe_rel_l2']:.2e})")
+    from masklm import Card as RefCard, Field as RefField
+    want = m.extract(PROBE, [RefCard(c.name, c.description, grouping=c.grouping, granularity=c.granularity,
+                                     fields=[RefField(f.name, f.description) for f in c.fields]) for c in probe_cards()]).to_dict()
+    tokenizer = enc.tok.backend_tokenizer
     del m, bb
 
     # 4. ONNX export
@@ -240,19 +283,27 @@ def main(argv=None):
     if rep["onnx_probe_rel_l2"] > (2e-3 if a.weights == "fp16" else 1e-4):
         raise SystemExit(f"the ONNX backbone does not match the reference (relative L2 {rep['onnx_probe_rel_l2']:.2e})")
 
-    # 5. heads, config
+    # 5. heads and the joined graph
+    from masklm_fast.graph import add_heads
     rcfg = json.load(open(os.path.join(a.release, "config.json"), encoding="utf-8"))
-    full = load_file(os.path.join(a.release, rcfg.get("weights", "model.safetensors")))
+    full = load_file(os.path.join(a.release, rcfg.pop("weights", "model.safetensors")))
     heads = {k: v.contiguous() for k, v in full.items() if not k.startswith("backbone.")}
-    save_file(heads, os.path.join(a.out, "heads.safetensors"), metadata={"format": "pt"})
-    files = sorted(os.path.relpath(os.path.join(d, f), a.out).replace(os.sep, "/") for d, _, fs in os.walk(a.out) for f in fs)
-    rcfg["weights"] = "heads.safetensors"
-    rcfg["masklm_fast"] = {"backbone_onnx": "backbone.onnx", "weights": a.weights, "attention": "com.microsoft.MultiHeadAttention",
-                           "hidden": cfg.hidden,
-                           "files": {f: sha256(os.path.join(a.out, f)) for f in files if f not in ("config.json", "build_report.json")}}
-    rcfg.pop("weights_sha256", None)
-    with open(os.path.join(a.out, "config.json"), "w", encoding="utf-8", newline="\n") as f:
-        json.dump(rcfg, f, indent=1)
+    del full
+    if a.keep_parts:
+        save_file(heads, os.path.join(a.out, "heads.safetensors"), metadata={"format": "pt"})
+    rep["joined"] = add_heads(a.out, heads)
+    if not a.keep_parts:
+        os.remove(final)   # its weights stay: model.onnx uses them
+
+    # 6. tokenizer, config
+    tokenizer.save(os.path.join(a.out, "tokenizer.json"), pretty=False)
+    files = write_config(a.out, rcfg, a.weights, cfg.hidden, a.keep_parts)
+
+    # 7. the finished folder against the reference model
+    got = load(a.out, threads=a.threads).extract(PROBE, probe_cards()).to_dict()
+    if not same_answer(got, want):
+        raise SystemExit(f"the finished model does not give the reference model's answer:\n{json.dumps(got)}\n{json.dumps(want)}")
+    rep["probe_objects"] = len(want["objects"])
     rep["bytes"] = {f: os.path.getsize(os.path.join(a.out, f)) for f in files}
     json.dump(rep, open(os.path.join(a.out, "build_report.json"), "w", encoding="utf-8"), indent=1)
     print(json.dumps(rep, indent=1))
