@@ -21,6 +21,12 @@ def sigmoid(x):
         return 1 / (1 + np.exp(-np.asarray(x, dtype=np.float32)))
 
 
+def shared(m):
+    """m: float32 masks (N, L) of 0 and 1 -> (N, N), how many tokens each two share. The same as m @ m.T, without NumPy's BLAS: that starts a thread
+    per processor of the machine, and in a process held to a few of them (a container's CPU limit) this one line took half a minute."""
+    return np.einsum("il,jl->ij", m, m)
+
+
 # ------------------------------------------------------------------ one reading
 def decode(out: dict, it: Item) -> list[dict]:
     """out: the outputs of model.onnx by name -> objects {"type" (card index), "mask" (text tokens), "p", "iou", "fields", "anchor"}"""
@@ -60,7 +66,7 @@ def decode(out: dict, it: Item) -> list[dict]:
 
 def _merge_slots(out: dict) -> list[list[int]]:
     z, m, card = out["pair"], (sigmoid(out["object_mask"]) > 0.5).astype(np.float32), out["object_card"]
-    size, inter = m.sum(1), m @ m.T
+    size, inter = m.sum(1), shared(m)
     score = 0.5 * (sigmoid((z + z.T) / 2) + inter / np.maximum(size[:, None] + size[None] - inter, 1))
     return _average_link(np.where(card[:, None] == card[None], score, 0), SAME_OBJECT)
 
@@ -193,7 +199,7 @@ def _drop_duplicates(objs: list[dict]) -> list[dict]:
     objs = list(objs)
     while len(objs) > 1:
         M = np.stack([o["mask"] for o in objs]).astype(np.float32)
-        size, inter = M.sum(1, dtype=np.float64), (M @ M.T).astype(np.float64)
+        size, inter = M.sum(1, dtype=np.float64), shared(M).astype(np.float64)
         union = size[:, None] + size[None] - inter
         iou = np.where(union > 0, inter / np.maximum(union, 1.0), 0.0)
         card, anchor = np.array([o["type"] for o in objs]), np.array([o["anchor"] for o in objs])

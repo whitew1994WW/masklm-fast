@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "masklm-fast"
-version = "0.2.0"
+version = "0.2.1"
 description = "Run MaskLM-0.8B on an ordinary PC, without a GPU and without PyTorch: the whole model as one ONNX graph"
 readme = "README.md"
 requires-python = ">=3.10"

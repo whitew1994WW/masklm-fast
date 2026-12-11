@@ -10,7 +10,7 @@ import os
 
 from .cards import Card, CardError, Extraction, Field, FieldResult, Result, Span
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 __all__ = ["load", "Card", "Field", "CardError", "Result", "Extraction", "FieldResult", "Span"]
 
 

@@ -1,4 +1,5 @@
 """The runtime without the model: a small tokenizer and a stand-in for model.onnx that marks given words. No download, no PyTorch."""
+import os
 import re
 import threading
 
@@ -152,3 +153,14 @@ def test_rules_on_records():
     weak = record({"who": [17, 20], "amount": [26, 32]}, .8, text, score=-5.0)
     assert len(rules.apply(row, {"predicted": [one, weak]}, rules.chosen_rules(["field_cut"]))["predicted"]) == 1
     assert rules.chosen_rules(True) == rules.RULES and rules.chosen_rules(False) == ()
+
+
+def test_shared_tokens_without_blas():
+    from masklm_fast import decode
+    m = (np.random.default_rng(0).random((40, 700)) < 0.3).astype(np.float32)
+    got = decode.shared(m)
+    assert got.dtype == np.float32 and got.tolist() == [[float(((a > 0) & (b > 0)).sum()) for b in m] for a in m]
+    assert decode.shared(m[:0]).shape == (0, 0)
+    for f in ("decode.py", "records.py"):   # see decode.shared
+        with open(os.path.join(os.path.dirname(decode.__file__), f), encoding="utf-8") as s:
+            assert not re.search(r"^(?!.*The same as).* @ ", s.read(), re.M), f

@@ -42,18 +42,16 @@ faster there.
 
 Seconds per text, once the model is loaded. A page is 500 words; a *card* is one thing to find.
 
-| | Desktop PC, 8 threads | 4 cores ² | 2 cores ² | 4 low-power cores ² |
+| | Desktop PC, 8 threads | 4 cores | 2 cores | 4 low-power cores |
 |---|---|---|---|---|
-| One page, 1 card | 2-3 | 4 | 6 | 13 |
-| One page, 5 cards, `fast` setting | 2-3 | 4 | 6 | 14 |
-| One page, 5 cards, default setting | 11 | 19 | 28 | 64 |
-| Ten pages, 5 cards, `fast` setting | 27-34 | 34 | 57 | 124 |
+| One page, 1 card | 2-3 | 3 | 5 | 13 |
+| One page, 5 cards, `fast` setting | 2-3 | 3 | 5 | 13 |
+| One page, 5 cards, default setting | 11 | 15 | 24 | 62 |
+| Ten pages, 5 cards, `fast` setting | 24-34 | 33 | 62 | 126 |
 
 Measured on one desktop PC (Intel Core i7-14700). The other columns are the same PC held to 4 or 2 of its fast cores, and to 4 of its slower, low-power cores, as a rough guide to smaller machines. Your own times will differ.
 
-² Measured with version 0.1, which was slightly slower.
-
-As an example, 200 contracts of two pages each, with five things to find in each, should take about 20 to 30 minutes on four recent cores with the
+As an example, 200 contracts of two pages each, with five things to find in each, should take about 20 minutes on four recent cores with the
 `fast` setting, and up to an hour and a half on low-power ones.
 
 ## Install
@@ -63,7 +61,7 @@ pip install "masklm-fast @ git+https://github.com/whitew1994WW/masklm-fast"
 ```
 
 That is all: Windows or Linux, with Python 3.10 or newer and git. It installs ONNX Runtime, NumPy, `tokenizers` and `huggingface_hub`; the model
-itself is downloaded the first time you load it.
+itself is downloaded the first time you load it. On Windows, `huggingface_hub` may then warn about symbolic links; you can ignore that.
 
 ## Quick start
 
@@ -180,7 +178,7 @@ On a GPU (RTX 4070 Ti SUPER) the standard package reads about 20 short documents
 
 **Same output.** On 203 development documents with their cards, the `default` setting gives the same objects, spans and fields as the standard package on
 202; on the other one, one field of one record has a different span. With `fast`, 145 of the 146 documents of up to 600 words are the same. Version 0.2 gives
-the same answers as version 0.1 on all 203 documents, with both settings.
+the same answers as version 0.1 on all 203 documents, with both settings, and takes about the same time; it loads faster and needs less memory.
 
 **Coming from version 0.1?** It kept PyTorch and needed the `masklm` package as well. Your code should keep working: `load()` takes the same arguments, except
 `backbone=`, which is gone, and cards made with `masklm.Card` are still accepted. You no longer need PyTorch or the clone of the model repository.
